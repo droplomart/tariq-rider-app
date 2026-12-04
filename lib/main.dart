@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'core.dart';
 import 'home_screen.dart';
 import 'login_screen.dart';
+import 'push.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -16,6 +17,10 @@ Future<void> main() async {
     );
   };
 
+  // Notifications
+  await Push.init();
+  if (Api.token != null) Push.register();
+
   runApp(const RiderApp());
 }
 
@@ -28,6 +33,7 @@ class RiderApp extends StatelessWidget {
     return MaterialApp(
       title: 'THG Rider',
       navigatorKey: navigatorKey,
+      scaffoldMessengerKey: messengerKey,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
