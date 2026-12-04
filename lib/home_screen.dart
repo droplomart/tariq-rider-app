@@ -23,6 +23,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool toggling = false;
   bool sending = false;
   int lastNew = 0;
+  int lastAvailable = 0;
+  int? accepting;
   Timer? locTimer;
   Timer? refreshTimer;
 
@@ -30,8 +32,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _load();
-    // Refresh order list every 30 seconds
-    refreshTimer = Timer.periodic(const Duration(seconds: 30), (_) => _load());
+    // Refresh the list every 20 seconds
+    refreshTimer = Timer.periodic(const Duration(seconds: 20), (_) => _load());
   }
 
   @override
@@ -41,20 +43,31 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  Future<void> _alert(String msg) async {
+    for (var i = 0; i < 3; i++) {
+      HapticFeedback.vibrate();
+      await Future.delayed(const Duration(milliseconds: 400));
+    }
+    if (mounted) showMsg(context, msg);
+  }
+
   Future<void> _load() async {
     try {
       final d = toMap(await Api.get('dashboard'));
       currency = toS(d['currency']).isEmpty ? 'AED' : toS(d['currency']);
       final isOn = toMap(d['rider'])['is_online'] == true;
-      final assigned = toList(d['active_orders'])
-          .where((o) => toMap(o)['status'] == 'assigned')
-          .length;
+      final available = toList(d['available_orders']).length;
+
+      if (available > lastAvailable && dash != null) {
+        _alert('🛒 New order available! Tap ACCEPT to take it.');
+      }
+      lastAvailable = available;
+
       if (!mounted) return;
       setState(() {
         dash = d;
         error = null;
         online = isOn;
-        lastNew = assigned;
       });
       if (isOn && locTimer == null) _startTracking();
       if (!isOn) _stopTracking();
@@ -112,18 +125,23 @@ class _HomeScreenState extends State<HomeScreen> {
       if (pos == null) return;
       final d = toMap(await Api.post(
           'location', {'lat': pos.latitude, 'lng': pos.longitude}));
+
+      // Order given to me by admin
       final n = toI(d['new_orders']);
       if (n > lastNew) {
-        // New order assigned!
         lastNew = n;
-        for (var i = 0; i < 3; i++) {
-          HapticFeedback.vibrate();
-          await Future.delayed(const Duration(milliseconds: 400));
-        }
-        if (mounted) showMsg(context, '🛵 New order assigned to you!');
+        _alert('🛵 A new order was assigned to you!');
         _load();
       } else {
         lastNew = n;
+      }
+
+      // New order waiting for a free rider
+      final a = toI(d['available']);
+      if (a > lastAvailable) {
+        _load(); // _load() vibrates and shows the list
+      } else if (a < lastAvailable) {
+        _load(); // someone else took it, refresh list
       }
     } catch (_) {
       // ignore, will try again in 10 seconds
@@ -147,10 +165,32 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() => online = false);
         _stopTracking();
       }
+      await _load();
     } on ApiException catch (e) {
       if (mounted) showMsg(context, e.message);
     } finally {
       if (mounted) setState(() => toggling = false);
+    }
+  }
+
+  // ---------- Accept ----------
+
+  Future<void> _accept(int id) async {
+    setState(() => accepting = id);
+    try {
+      await Api.post('accept', {'id': id});
+      if (!mounted) return;
+      showMsg(context, '✅ Order is yours! Go to the store to pick it up.');
+      await _load();
+      if (!mounted) return;
+      await Navigator.push(
+          context, MaterialPageRoute(builder: (_) => OrderScreen(id: id)));
+      _load();
+    } on ApiException catch (e) {
+      if (mounted) showMsg(context, e.message);
+      _load();
+    } finally {
+      if (mounted) setState(() => accepting = null);
     }
   }
 
@@ -236,6 +276,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _body(Map<String, dynamic> d) {
     final today = toMap(d['today']);
     final orders = toList(d['active_orders']).map(toMap).toList();
+    final available = toList(d['available_orders']).map(toMap).toList();
     final onColor = online ? const Color(0xFF16A34A) : Colors.grey.shade600;
 
     return ListView(
@@ -306,34 +347,51 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         const SizedBox(height: 20),
 
-        Text('Active orders (${orders.length})',
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 10),
-
-        if (orders.isEmpty)
-          Container(
-            padding: const EdgeInsets.all(30),
-            decoration: BoxDecoration(
-                color: Colors.white, borderRadius: BorderRadius.circular(14)),
-            child: Column(
-              children: [
-                Icon(Icons.inbox_outlined, size: 56, color: Colors.grey.shade400),
-                const SizedBox(height: 8),
-                Text(
-                  online
-                      ? 'No orders yet. New orders will appear here.'
-                      : 'You are offline.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.grey.shade600),
-                ),
-              ],
+        // My current order
+        if (orders.isNotEmpty) ...[
+          const Text('My order',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 10),
+          ...orders.map(_orderCard),
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 12),
+            child: Text(
+              'Deliver this order to get the next one.',
+              style: TextStyle(color: Colors.grey.shade600),
             ),
           ),
+        ],
 
-        ...orders.map(_orderCard),
+        // New orders anyone free can take
+        if (online && orders.isEmpty) ...[
+          Text('New orders (${available.length})',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 10),
+          if (available.isEmpty)
+            _emptyBox('No orders right now.\nNew orders will appear here.'),
+          ...available.map(_availableCard),
+        ],
+
+        if (!online && orders.isEmpty)
+          _emptyBox('You are offline.\nGo online to see new orders.'),
       ],
     );
   }
+
+  Widget _emptyBox(String text) => Container(
+        padding: const EdgeInsets.all(30),
+        decoration: BoxDecoration(
+            color: Colors.white, borderRadius: BorderRadius.circular(14)),
+        child: Column(
+          children: [
+            Icon(Icons.inbox_outlined, size: 56, color: Colors.grey.shade400),
+            const SizedBox(height: 8),
+            Text(text,
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.grey.shade600)),
+          ],
+        ),
+      );
 
   Widget _stat(IconData icon, String label, String value) => Container(
         padding: const EdgeInsets.all(14),
@@ -353,6 +411,87 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       );
 
+  // An order waiting for a rider
+  Widget _availableCard(Map<String, dynamic> o) {
+    final id = toI(o['id']);
+    final cash = toD(o['collect_cash']);
+    final busy = accepting == id;
+    return Card(
+      elevation: 0,
+      color: Colors.white,
+      margin: const EdgeInsets.only(bottom: 10),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: Color(0xFF16A34A), width: 2),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.location_on, color: Colors.red),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(toS(o['area']),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 16, fontWeight: FontWeight.bold)),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '${toD(o['distance_km'])} km from store  •  ${toI(o['item_count'])} items  •  ${fmtDate(toS(o['created_at']))}',
+              style: TextStyle(color: Colors.grey.shade700),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Text(money(toD(o['total'])),
+                    style: const TextStyle(
+                        fontSize: 18, fontWeight: FontWeight.bold)),
+                const SizedBox(width: 10),
+                if (cash > 0)
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.shade100,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text('💵 Cash',
+                        style: TextStyle(fontWeight: FontWeight.bold)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: FilledButton.icon(
+                onPressed: accepting != null ? null : () => _accept(id),
+                icon: busy
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2.5, color: Colors.white))
+                    : const Icon(Icons.check_circle),
+                label: const Text('ACCEPT ORDER',
+                    style:
+                        TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // My own order
   Widget _orderCard(Map<String, dynamic> o) {
     final status = toS(o['status']);
     final cash = toD(o['collect_cash']);
@@ -420,6 +559,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       style: const TextStyle(fontWeight: FontWeight.bold)),
                 ),
               ],
+              const SizedBox(height: 8),
+              Text('Tap to open',
+                  style: TextStyle(color: Colors.grey.shade500, fontSize: 12)),
             ],
           ),
         ),
