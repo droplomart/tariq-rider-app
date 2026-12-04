@@ -28,6 +28,10 @@ class _HomeScreenState extends State<HomeScreen> {
   Timer? locTimer;
   Timer? refreshTimer;
 
+  // Background location (keeps working when the app is minimized / screen off)
+  StreamSubscription<Position>? posSub;
+  Position? lastPos;
+
   @override
   void initState() {
     super.initState();
@@ -38,7 +42,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
-    locTimer?.cancel();
+    _stopTracking();
     refreshTimer?.cancel();
     super.dispose();
   }
@@ -78,10 +82,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // ---------- Location ----------
 
-  Future<Position?> _position() async {
+  Future<bool> _locationReady() async {
     if (!await Geolocator.isLocationServiceEnabled()) {
       if (mounted) showMsg(context, 'Please turn on location (GPS)');
-      return null;
+      return false;
     }
     var perm = await Geolocator.checkPermission();
     if (perm == LocationPermission.denied) {
@@ -92,8 +96,13 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         showMsg(context, 'Location permission is required to go online');
       }
-      return null;
+      return false;
     }
+    return true;
+  }
+
+  Future<Position?> _position() async {
+    if (!await _locationReady()) return null;
     try {
       return await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
@@ -106,22 +115,51 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _startTracking() {
+  Future<void> _startTracking() async {
+    if (posSub != null) return;
     locTimer?.cancel();
-    locTimer = Timer.periodic(const Duration(seconds: 10), (_) => _sendLocation());
+    // Send the latest position to the server every 15 seconds
+    locTimer = Timer.periodic(const Duration(seconds: 15), (_) => _sendLocation());
+
+    if (!await _locationReady()) return;
+
+    // Location stream with a "foreground service" notification:
+    // Android keeps it running when the app is in the background.
+    final settings = AndroidSettings(
+      accuracy: LocationAccuracy.high,
+      distanceFilter: 5,
+      intervalDuration: const Duration(seconds: 10),
+      foregroundNotificationConfig: const ForegroundNotificationConfig(
+        notificationTitle: 'THG Rider — Online',
+        notificationText: 'Sharing your location with the store',
+        notificationChannelName: 'Rider location',
+        enableWakeLock: true,
+        setOngoing: true,
+      ),
+    );
+    posSub = Geolocator.getPositionStream(locationSettings: settings).listen(
+      (p) => lastPos = p,
+      onError: (_) {
+        posSub?.cancel();
+        posSub = null;
+      },
+    );
     _sendLocation();
   }
 
   void _stopTracking() {
     locTimer?.cancel();
     locTimer = null;
+    posSub?.cancel(); // also removes the "Online" notification
+    posSub = null;
+    lastPos = null;
   }
 
   Future<void> _sendLocation() async {
     if (sending) return;
     sending = true;
     try {
-      final pos = await _position();
+      final pos = lastPos ?? await _position();
       if (pos == null) return;
       final d = toMap(await Api.post(
           'location', {'lat': pos.latitude, 'lng': pos.longitude}));
@@ -144,7 +182,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _load(); // someone else took it, refresh list
       }
     } catch (_) {
-      // ignore, will try again in 10 seconds
+      // ignore, will try again in 15 seconds
     } finally {
       sending = false;
     }
@@ -159,7 +197,8 @@ class _HomeScreenState extends State<HomeScreen> {
         await Api.post('set_online',
             {'online': 1, 'lat': pos.latitude, 'lng': pos.longitude});
         setState(() => online = true);
-        _startTracking();
+        lastPos = pos;
+        await _startTracking();
       } else {
         await Api.post('set_online', {'online': 0});
         setState(() => online = false);
@@ -306,7 +345,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     const SizedBox(height: 2),
                     Text(
                         online
-                            ? 'Sharing location • keep the app open'
+                            ? 'Sharing location • works with screen off'
                             : 'Go online to receive orders',
                         style: const TextStyle(color: Colors.white70)),
                   ],
